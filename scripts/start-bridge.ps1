@@ -139,22 +139,36 @@ Say 'listening on 127.0.0.1:8787'
 
 # --- tunnel ------------------------------------------------------------------
 Step 'Opening the quick tunnel'
-Remove-Item $tunnelLog -ErrorAction SilentlyContinue
-Start-Process -FilePath $cloudflared `
-  -ArgumentList 'tunnel', '--url', 'http://127.0.0.1:8787', '--no-autoupdate' `
-  -WorkingDirectory $repo -WindowStyle Hidden `
-  -RedirectStandardError $tunnelLog -RedirectStandardOutput "$tunnelLog.out"
-
+# trycloudflare sometimes refuses to hand out a quick tunnel ("failed to parse
+# quick Tunnel ID: invalid UUID length: 0") and cloudflared exits at once. The
+# refusal is transient, so a process that died without a hostname means "ask
+# again", not "keep waiting until the timeout".
 $hostname = $null
-$deadline = $TunnelTimeoutSeconds * 2
-foreach ($i in 1..$deadline) {
-  Start-Sleep -Milliseconds 500
-  if (-not (Test-Path $tunnelLog)) { continue }
-  $text = Get-Content $tunnelLog -Raw -ErrorAction SilentlyContinue
-  $m = [regex]::Match($text, 'https://[a-z0-9\-]+\.trycloudflare\.com')
-  if ($m.Success) { $hostname = $m.Value; break }
+$attempts = 4
+foreach ($attempt in 1..$attempts) {
+  Remove-Item $tunnelLog -ErrorAction SilentlyContinue
+  $tunnel = Start-Process -FilePath $cloudflared -PassThru `
+    -ArgumentList 'tunnel', '--url', 'http://127.0.0.1:8787', '--no-autoupdate' `
+    -WorkingDirectory $repo -WindowStyle Hidden `
+    -RedirectStandardError $tunnelLog -RedirectStandardOutput "$tunnelLog.out"
+
+  foreach ($i in 1..($TunnelTimeoutSeconds * 2)) {
+    Start-Sleep -Milliseconds 500
+    $text = Get-Content $tunnelLog -Raw -ErrorAction SilentlyContinue
+    if ($text) {
+      $m = [regex]::Match($text, 'https://[a-z0-9\-]+\.trycloudflare\.com')
+      if ($m.Success) { $hostname = $m.Value; break }
+    }
+    if ($tunnel.HasExited) { break }
+  }
+  if ($hostname) { break }
+
+  if (-not $tunnel.HasExited) { Stop-Process -Id $tunnel.Id -Force -ErrorAction SilentlyContinue }
+  $why = Get-Content $tunnelLog -ErrorAction SilentlyContinue | Select-Object -Last 1
+  Say "attempt $attempt/$attempts got no hostname: $why"
+  if ($attempt -lt $attempts) { Start-Sleep -Seconds 5 }
 }
-if (-not $hostname) { throw "No tunnel hostname within ${TunnelTimeoutSeconds}s. See $tunnelLog" }
+if (-not $hostname) { throw "No tunnel hostname after $attempts attempts. See $tunnelLog" }
 Say $hostname
 
 # Confirm the hostname actually serves this bridge before publishing it, so the

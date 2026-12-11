@@ -74,7 +74,10 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.Co
 
 ### Lỗi hay gặp
 
-- **failed to parse quick Tunnel ID: invalid UUID length: 0**: trycloudflare đang lỗi tạm thời, chạy lại là được.
+- **failed to parse quick Tunnel ID: invalid UUID length: 0**: trycloudflare đang lỗi tạm thời. Script tự thử lại tối
+  đa 4 lần (2026-12-11 phải đến lần thứ 4 mới được). Hết 4 lần vẫn lỗi thì đợi vài phút rồi chạy lại script.
+- Script báo **this machine cannot resolve it yet**: DNS của máy này chưa thấy tên tunnel mới, các thiết bị khác vẫn
+  vào được. Muốn kiểm tra từ máy này thì hỏi DNS công cộng: curl --doh-url https://1.1.1.1/dns-query <URL>/api/health.
 - Web báo **Failed to fetch**: bridge hoặc tunnel đã chết, hoặc Netlify chưa build xong bản có URL mới. Xem bảng
   Troubleshooting trong bridge/README.md.
 - Token truy cập nằm trong **bridge/config.json** (file này bị gitignore). Không commit token, không chép nó sang
