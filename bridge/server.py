@@ -56,7 +56,8 @@ DEFAULT_CONFIG = {
     # Shared secret the web UI must send as `Authorization: Bearer <token>`.
     # Generated on first run.
     "token": "",
-    # Path to the Claude Code executable, or just "claude" if it is on PATH.
+    # Path to the Claude Code executable, "claude" if it is on PATH, or
+    # "extension" for the binary bundled with the newest Cursor/VS Code extension.
     "claude_path": "claude",
     # Working directory Claude runs in. This is the folder it can read and edit.
     "default_cwd": PROJECT_ROOT,
@@ -200,8 +201,36 @@ RUNS_LOCK = threading.Lock()
 RUN_SLOTS = threading.BoundedSemaphore(max(1, int(CONFIG["max_concurrent"])))
 
 
+EXTENSION_DIRS = [
+    os.path.join(os.path.expanduser("~"), ".cursor", "extensions"),
+    os.path.join(os.path.expanduser("~"), ".vscode", "extensions"),
+]
+
+
+def newest_extension_claude():
+    """The native binary bundled with the newest installed Claude Code IDE extension."""
+    exe = "claude.exe" if IS_WINDOWS else "claude"
+    best = None
+    for base in EXTENSION_DIRS:
+        try:
+            names = os.listdir(base)
+        except OSError:
+            continue
+        for name in names:
+            match = re.match(r"anthropic\.claude-code-(\d+(?:\.\d+)*)", name)
+            path = os.path.join(base, name, "resources", "native-binary", exe)
+            if not match or not os.path.isfile(path):
+                continue
+            version = tuple(int(part) for part in match.group(1).split("."))
+            if best is None or version > best[0]:
+                best = (version, path)
+    return best[1] if best else None
+
+
 def resolve_claude():
     configured = CONFIG.get("claude_path") or "claude"
+    if configured.lower() == "extension":
+        return newest_extension_claude()
     found = shutil.which(configured)
     if found:
         return found
@@ -211,6 +240,30 @@ def resolve_claude():
 
 
 CLAUDE_BIN = resolve_claude()
+
+
+def child_env():
+    # Re-read from the registry: a bridge launched by a process older than the token never inherits it.
+    env = dict(os.environ)
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            token, _ = winreg.QueryValueEx(key, "CLAUDE_CODE_OAUTH_TOKEN")
+        if token:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    except OSError:
+        pass
+    return env
+
+
+def claude_bin():
+    # An IDE extension update deletes the old version's folder, so a path
+    # resolved at startup can vanish while the bridge is still running.
+    global CLAUDE_BIN
+    if not CLAUDE_BIN or not os.path.isfile(CLAUDE_BIN):
+        CLAUDE_BIN = resolve_claude()
+    return CLAUDE_BIN
 
 
 def kill_process_tree(proc):
@@ -913,10 +966,11 @@ def run_worker(run):
         }
         if IS_WINDOWS:
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            popen_kwargs["env"] = child_env()
         else:
             popen_kwargs["start_new_session"] = True
 
-        cmd = [CLAUDE_BIN] + run.command
+        cmd = [claude_bin()] + run.command
         proc = subprocess.Popen(cmd, **popen_kwargs)
         run.proc = proc
 
@@ -1209,8 +1263,8 @@ class Bridge(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "claudePath": CLAUDE_BIN,
-                    "claudeFound": bool(CLAUDE_BIN),
+                    "claudePath": claude_bin(),
+                    "claudeFound": bool(claude_bin()),
                     "cwd": os.path.abspath(CONFIG["default_cwd"]),
                     "allowedCwds": [
                         os.path.abspath(p) for p in CONFIG.get("allowed_cwds", [])
@@ -1348,7 +1402,7 @@ class Bridge(BaseHTTPRequestHandler):
         # build_command reads this to decide the input format, so it has to see
         # the validated list rather than whatever the client sent.
         payload["images"] = images
-        if not CLAUDE_BIN:
+        if not claude_bin():
             return self.send_json(
                 500,
                 {
